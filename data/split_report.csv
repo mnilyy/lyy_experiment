@@ -1,0 +1,6 @@
+﻿dataset,n_common,n_train,n_test,n_images_dir,n_masks_dir,examples_images_only,examples_masks_only
+bladder,1897,1518,379,1897,1897,,
+CVC-ClinicDB,612,490,122,612,612,,
+ISIC2018,2594,2075,519,2594,2594,,
+Kvasir-SEG,1000,800,200,1000,1000,,
+Kvasir-sessile,196,157,39,196,196,,

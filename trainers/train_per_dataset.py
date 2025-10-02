@@ -32,6 +32,7 @@ def parse_args():
     p.add_argument('--dataset', action='append', help='dataset name to train; if omitted trains all datasets from config')
     p.add_argument('--out_root', default=None, help='root folder to save checkpoints (overrides config.train.out_dir if provided)')
     p.add_argument('--device', default=None, help="device (e.g. 'cuda' or 'cpu'). If omitted, uses CUDA if available.")
+    p.add_argument('--gpu_ids', type=str, default=None, help='comma-separated GPU IDs to use (e.g., "0,1,2"). If omitted, uses all available GPUs or single GPU.')
     p.add_argument('--resume', default=None, help='optional checkpoint path to resume (applied per-dataset if provided path contains {dataset})')
     p.add_argument('--max_samples', type=int, default=None, help='limit number of samples in dataset (for fast debugging)')
     p.add_argument('--num_workers', type=int, default=None, help='override num_workers from config')
@@ -67,8 +68,27 @@ def main():
     if not datasets_to_run:
         raise RuntimeError("No datasets specified (either provide --dataset or set data.datasets in config).")
 
-    device = torch.device(args.device if args.device else ('cuda' if torch.cuda.is_available() else 'cpu'))
+    # 处理GPU设备配置
+    if args.device:
+        # 如果明确指定了device，使用指定的设备
+        device = torch.device(args.device)
+        gpu_ids = None
+        use_multi_gpu = False
+    elif args.gpu_ids:
+        # 如果指定了gpu_ids，解析并设置多GPU
+        gpu_ids = [int(x.strip()) for x in args.gpu_ids.split(',')]
+        device = torch.device(f'cuda:{gpu_ids[0]}')  # 主设备是第一个GPU
+        use_multi_gpu = len(gpu_ids) > 1
+        print(f"Using GPUs: {gpu_ids}")
+    else:
+        # 默认行为：使用CUDA如果可用
+        device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+        gpu_ids = None
+        use_multi_gpu = False
+    
     print("Device:", device)
+    if use_multi_gpu:
+        print(f"Multi-GPU training enabled with {len(gpu_ids)} GPUs: {gpu_ids}")
 
     img_size = tuple(cfg['data'].get('img_size')) if cfg['data'].get('img_size') else None
     train_cfg = cfg.get('train', {})
@@ -104,7 +124,13 @@ def main():
                      bilinear=model_cfg.get('bilinear', True),
                      norm=model_cfg.get('norm', 'in'))
         model = model.to(device)
-        print("Model params:", model.num_params())
+        
+        # 如果使用多GPU，用DataParallel包装模型
+        if use_multi_gpu and gpu_ids:
+            model = torch.nn.DataParallel(model, device_ids=gpu_ids)
+            print(f"Model wrapped with DataParallel using GPUs: {gpu_ids}")
+        
+        print("Model params:", model.module.num_params() if use_multi_gpu else model.num_params())
 
         # loss, optimizer, scheduler
         loss_cfg = cfg.get('loss', None)
@@ -135,11 +161,14 @@ def main():
                 if st is None and isinstance(ckpt, dict):
                     st = ckpt
                 if st is not None:
-                    # strip module. prefix
+                    # strip module. prefix for compatibility with DataParallel
                     newst = {}
                     for k,v in st.items():
                         newst[k[len('module.'):]] = v if k.startswith('module.') else v
-                    model.load_state_dict(newst, strict=False)
+                    
+                    # 加载到正确的模型（考虑DataParallel包装）
+                    target_model = model.module if use_multi_gpu else model
+                    target_model.load_state_dict(newst, strict=False)
                     print("Loaded state dict (resume).")
                 else:
                     print("[WARN] resume file had no model state dict; skipping load.")
@@ -162,7 +191,9 @@ def main():
 
             # save per-epoch ckpt
             ckpt_path = os.path.join(ds_out, f"epoch_{epoch:03d}.pth")
-            state = {'epoch': epoch, 'model_state': model.state_dict(), 'optim_state': optimizer.state_dict()}
+            # 保存模型状态时需要考虑DataParallel包装
+            model_state = model.module.state_dict() if use_multi_gpu else model.state_dict()
+            state = {'epoch': epoch, 'model_state': model_state, 'optim_state': optimizer.state_dict()}
             torch.save(state, ckpt_path)
             print(f"[{ds_name}] Saved {ckpt_path}")
 

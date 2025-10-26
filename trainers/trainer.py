@@ -70,7 +70,7 @@ def main(config_path):
         sch = cfg['train']['scheduler']
         scheduler = torch.optim.lr_scheduler.StepLR(optimizer, step_size=sch.get('step_size',10), gamma=sch.get('gamma',0.1))
 
-    scaler = GradScaler() if (device.type == 'cuda' and cfg['train'].get('use_amp', False)) else None
+    scaler = torch.amp.GradScaler('cuda') if (device.type == 'cuda' and cfg['train'].get('use_amp', False)) else None
 
     out_dir = cfg.get('out_dir', 'checkpoints')
     best_metric = -1.0

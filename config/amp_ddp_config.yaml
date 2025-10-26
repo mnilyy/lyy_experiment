@@ -1,0 +1,32 @@
+data:
+  root: "data"
+  datasets: ["bladder","CVC-ClinicDB","ISIC2018","Kvasir-SEG","Kvasir-sessile"]
+  img_size: [512, 512]
+
+model:
+  in_channels: 3
+  num_classes: 1
+  base_c: 64
+  bilinear: true
+  norm: "in"  # InstanceNorm对DDP更友好
+
+train:
+  epochs: 50
+  batch_size: 4  # 双卡时每卡6，总batch_size=12
+  num_workers: 8  # 双卡时增加workers
+  lr: 0.0001  # 加倍（原默认是0.0001）
+  use_amp: true   # 启用AMP
+  log_every: 20
+  # scheduler配置
+  scheduler:
+    step_size: 15
+    gamma: 0.1
+
+loss:
+  type: "dice_bce"
+  alpha: 1.0
+  dice_smooth: 1.0
+  pos_weight: null
+
+out_dir: "checkpoints_amp_ddp"  # 区分输出目录
+device: "cuda"

@@ -17,6 +17,7 @@ import argparse
 import yaml
 import time
 import torch
+import glob
 from torch.cuda.amp import GradScaler
 from torch.utils.data import DataLoader
 
@@ -141,7 +142,7 @@ def main():
             sch = train_cfg['scheduler']
             scheduler = torch.optim.lr_scheduler.StepLR(optimizer, step_size=sch.get('step_size',10), gamma=sch.get('gamma',0.1))
 
-        scaler = GradScaler() if (device.type == 'cuda' and train_cfg.get('use_amp', False)) else None
+        scaler = torch.amp.GradScaler('cuda') if device.type == 'cuda' and train_cfg.get('use_amp', False) else None
 
         # out dirs per dataset
         ds_out = os.path.join(out_root, ds_name)
@@ -177,6 +178,22 @@ def main():
 
         best_metric = -1.0
         start_epoch = 1
+        
+        # 清理旧的epoch模型文件，只保留best.pth和last.pth
+        def cleanup_old_checkpoints(output_dir):
+            """清理旧的epoch_xxx.pth文件，节省硬盘空间"""
+            epoch_files = glob.glob(os.path.join(output_dir, 'epoch_*.pth'))
+            if epoch_files:
+                print(f"[{ds_name}] Cleaning up {len(epoch_files)} old epoch checkpoint files...")
+                for f in epoch_files:
+                    try:
+                        os.remove(f)
+                        print(f"[{ds_name}] Removed {f}")
+                    except Exception as e:
+                        print(f"[{ds_name}] Failed to remove {f}: {e}")
+        
+        # 在训练开始前清理旧文件
+        cleanup_old_checkpoints(ds_out)
         for epoch in range(start_epoch, epochs+1):
             print(f"\n[{ds_name}] Epoch {epoch}/{epochs}")
             train_res = train_one_epoch(model, device, train_loader, optimizer, loss_fn, scaler=scaler, log_every=train_cfg.get('log_every',50))
@@ -189,20 +206,21 @@ def main():
             if scheduler is not None:
                 scheduler.step()
 
-            # save per-epoch ckpt
-            ckpt_path = os.path.join(ds_out, f"epoch_{epoch:03d}.pth")
             # 保存模型状态时需要考虑DataParallel包装
             model_state = model.module.state_dict() if use_multi_gpu else model.state_dict()
             state = {'epoch': epoch, 'model_state': model_state, 'optim_state': optimizer.state_dict()}
-            torch.save(state, ckpt_path)
-            print(f"[{ds_name}] Saved {ckpt_path}")
-
-            # save best by dice
+            
+            # 只保存最佳模型，不保存每轮的checkpoint
             if val_res.get('dice', -1.0) > best_metric:
                 best_metric = val_res['dice']
                 best_path = os.path.join(ds_out, 'best.pth')
                 torch.save(state, best_path)
-                print(f"[{ds_name}] New best. Saved {best_path}")
+                print(f"[{ds_name}] New best dice={best_metric:.4f}. Saved {best_path}")
+            
+            # 可选：保存最后一轮的模型（覆盖之前的last.pth）
+            last_path = os.path.join(ds_out, 'last.pth')
+            torch.save(state, last_path)
+            print(f"[{ds_name}] Saved latest model to {last_path}")
 
         # end dataset training
         print(f"\nFinished training dataset: {ds_name}. Best dice = {best_metric:.4f}")

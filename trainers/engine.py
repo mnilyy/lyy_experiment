@@ -55,7 +55,7 @@ def train_one_epoch(model, device, loader, optimizer, loss_fn, scaler=None, log_
 
         optimizer.zero_grad()
         if scaler is not None:
-            with torch.cuda.amp.autocast():
+            with torch.amp.autocast('cuda'):
                 logits = model(imgs)
                 loss = loss_fn(logits, target)
             scaler.scale(loss).backward()

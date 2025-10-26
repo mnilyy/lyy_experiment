@@ -12,10 +12,10 @@ model:
 
 train:
   epochs: 50
-  batch_size: 4
-  num_workers: 4
+  batch_size: 8  # 双卡时可以增加到8-16，单卡AMP可以用6-8
+  num_workers: 8  # 双卡时增加workers
   lr: 0.0001
-  use_amp: false
+  use_amp: true   # 启用AMP
   log_every: 20
   # scheduler: null   # or {step_size:10, gamma:0.1}
   scheduler: # 可选

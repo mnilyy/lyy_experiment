@@ -21,6 +21,12 @@ train:
   scheduler: # 可选
     step_size: 15
     gamma: 0.1
+  # CPS配置
+  cps:
+    enabled: true  # 是否启用CPS（单卡训练默认关闭，需要时手动开启）
+    lambda: 1.0     # CPS权重λ
+    labeled_frac: 0.25 # 每个batch中有监督样本比例
+    pseudo_logit_threshold: 0.0  # 伪标签的logit阈值（默认0.0，等价sigmoid 0.5）
 
 loss:
   type: "dice_bce"

@@ -1,0 +1,22 @@
+model:
+  name: "unet"
+  in_channels: 3
+  out_channels: 1
+
+train:
+  epochs: 50
+  batch_size: 4
+  learning_rate: 0.001
+  weight_decay: 0.0001
+  mcf:
+    enabled: true
+    cps_w: 1.0
+    rectification_weight: 0.1
+    labeled_frac: 0.5
+    pseudo_prob_threshold: 0.75
+    ramp_up_epoch: 10
+
+data:
+  root: "/home/lyy/my_projects/experiment/data"
+  img_size: [256, 256]
+  num_workers: 4

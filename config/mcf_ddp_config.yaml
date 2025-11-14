@@ -1,0 +1,42 @@
+data:
+  root: "data"
+  datasets: ["bladder","CVC-ClinicDB","ISIC2018","Kvasir-SEG","Kvasir-sessile"]
+  img_size: [512, 512]
+
+model:
+  type: "dual_hetero_unet"  # 使用异构双分支模型 (UNet + UNet++)
+  in_channels: 3
+  num_classes: 1
+  base_c: 64
+  bilinear: true
+  norm_type: "in"  # InstanceNorm对DDP更友好
+  deep_supervision: false  # UNet++的深度监督，默认关闭
+
+train:
+  epochs: 50
+  batch_size: 4  # 双卡时每卡4，总batch_size=8
+  num_workers: 8  # 双卡时增加workers
+  lr: 0.0001
+  use_amp: true   # 启用AMP
+  log_every: 20
+  # scheduler配置
+  scheduler:
+    step_size: 15
+    gamma: 0.1
+  # MCF配置
+  mcf:
+    enabled: true  # 启用MCF训练
+    cps_w: 1.5     # 一致性损失权重 (对应论文中的λ_cons)
+    rectification_weight: 0.1  # 纠偏损失权重 (对应论文中的λ_rect)
+    labeled_frac: 0.25  # 每个batch中有监督样本比例
+    pseudo_prob_threshold: 0.75  # 伪标签生成的概率阈值 (用于好学生选择)
+    ramp_up_epoch: 10  # 一致性损失的ramp-up周期数 (前10个epoch逐渐增加权重)
+
+loss:
+  type: "dice_bce"
+  alpha: 1.0
+  dice_smooth: 1.0
+  pos_weight: null
+
+out_dir: "checkpoints_mcf_ddp"  # MCF输出目录
+device: "cuda"

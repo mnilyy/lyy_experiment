@@ -14,10 +14,35 @@ import pandas as pd
 # project imports (ensure these modules are importable from your project root)
 from datasets.dataset import BasenameSegDataset
 from models.unet import UNet
+from models.dual_unet import DualUNet
+import torch.nn as nn
 from losses.losses import get_loss
 from trainers.engine import validate_one_epoch
 
 from torch.utils.data import DataLoader, ConcatDataset
+
+def infer_model_type_from_ckpt(ckpt_path):
+    """
+    Inspect checkpoint to infer model type.
+    If state_dict contains keys starting with 'branch1.'/'branch2.',
+    we consider it a DualUNet (CPS) checkpoint. Otherwise, UNet.
+    """
+    try:
+        ckpt = torch.load(ckpt_path, map_location='cpu')
+    except Exception:
+        return 'unet'
+    candidate_keys = ['model_state', 'state_dict', 'model_state_dict', 'model', 'state']
+    state_dict = None
+    for k in candidate_keys:
+        if isinstance(ckpt, dict) and k in ckpt:
+            state_dict = ckpt[k]
+            break
+    if state_dict is None and isinstance(ckpt, dict):
+        state_dict = ckpt
+    if not isinstance(state_dict, dict):
+        return 'unet'
+    has_branch = any(str(key).startswith('branch1.') or str(key).startswith('branch2.') for key in state_dict.keys())
+    return 'dual_unet' if has_branch else 'unet'
 
 def parse_args():
     p = argparse.ArgumentParser()
@@ -30,9 +55,11 @@ def parse_args():
     p.add_argument('--num_workers', type=int, default=4, help='num workers for DataLoader')
     p.add_argument('--device', default='cuda' if torch.cuda.is_available() else 'cpu')
     p.add_argument('--compute_hd95', action='store_true', help='compute slow metrics (HD95/ASSD)')
+    p.add_argument('--model_type', default=None, choices=[None, 'unet', 'dual_unet'],
+                   help='override model type. If not set, inferred from checkpoint.')
     return p.parse_args()
 
-def load_checkpoint_to_model(ckpt_path, model, device):
+def load_checkpoint_to_model(ckpt_path, model, device, prefer_branch1=False):
     ckpt = torch.load(ckpt_path, map_location=device)
     print("Checkpoint top-level keys:", list(ckpt.keys()))
     candidate_keys = ['model_state', 'state_dict', 'model_state_dict', 'model', 'state']
@@ -51,9 +78,19 @@ def load_checkpoint_to_model(ckpt_path, model, device):
             raise RuntimeError("Cannot find model state dict in checkpoint. Top keys: " + ", ".join(list(ckpt.keys())))
     # remove possible 'module.' prefix from keys
     new_state = OrderedDict()
+    # If evaluating a UNet but checkpoint is DualUNet, keep branch1.* only and strip prefix
+    is_dual_ckpt = any(str(k).startswith('branch1.') or str(k).startswith('branch2.') for k in state_dict.keys())
     for k, v in state_dict.items():
-        new_key = k[len('module.'):] if k.startswith('module.') else k
-        new_state[new_key] = v
+        k2 = k[len('module.'):] if str(k).startswith('module.') else str(k)
+        if prefer_branch1 and is_dual_ckpt:
+            if k2.startswith('branch1.'):
+                new_key = k2[len('branch1.'):]
+                new_state[new_key] = v
+            else:
+                # skip branch2.* when loading into single UNet
+                continue
+        else:
+            new_state[k2] = v
     res = model.load_state_dict(new_state, strict=False)
     print("load_state_dict result: missing keys:", len(res.missing_keys), "unexpected:", len(res.unexpected_keys))
     if res.missing_keys:
@@ -240,19 +277,41 @@ def main():
     val_loader = DataLoader(concat_ds, batch_size=batch_size, shuffle=False,
                             num_workers=args.num_workers, pin_memory=True, drop_last=False)
 
+    # decide model type (use CLI override, else infer from checkpoint)
+    model_type = args.model_type or infer_model_type_from_ckpt(args.ckpt)
+    print(f"Model type for evaluation: {model_type}")
+
     # build model (use defaults from config if available)
     model_cfg = cfg.get('model', {})
-    model = UNet(in_channels=model_cfg.get('in_channels', 3),
-                 num_classes=model_cfg.get('num_classes', 1),
-                 base_c=model_cfg.get('base_c', 64),
-                 bilinear=model_cfg.get('bilinear', True),
-                 norm=model_cfg.get('norm', 'in'))
+    if model_type == 'dual_unet':
+        model = DualUNet(in_channels=model_cfg.get('in_channels', 3),
+                         num_classes=model_cfg.get('num_classes', 1),
+                         base_c=model_cfg.get('base_c', 64),
+                         bilinear=model_cfg.get('bilinear', True),
+                         norm=model_cfg.get('norm', 'in'))
+        # wrapper to return branch1 logits
+        class Branch1Wrapper(nn.Module):
+            def __init__(self, dual_model):
+                super().__init__()
+                self.dual_model = dual_model
+            def forward(self, x):
+                return self.dual_model(x, branch='branch1')
+        eval_model = Branch1Wrapper(model)
+        prefer_branch1 = False
+    else:
+        model = UNet(in_channels=model_cfg.get('in_channels', 3),
+                     num_classes=model_cfg.get('num_classes', 1),
+                     base_c=model_cfg.get('base_c', 64),
+                     bilinear=model_cfg.get('bilinear', True),
+                     norm=model_cfg.get('norm', 'in'))
+        eval_model = model
+        prefer_branch1 = True
     device = torch.device(args.device)
     model = model.to(device)
     print("Model params:", model.num_params())
 
     # load checkpoint
-    load_checkpoint_to_model(args.ckpt, model, device)
+    load_checkpoint_to_model(args.ckpt, model, device, prefer_branch1=prefer_branch1)
 
     # build loss consistent with training config
     loss_cfg = cfg.get('loss', None)
@@ -260,7 +319,7 @@ def main():
 
     # run validation
     print("Starting evaluation on dataset(s):", datasets_list)
-    res = validate_one_epoch(model, device, val_loader, loss_fn,
+    res = validate_one_epoch(eval_model, device, val_loader, loss_fn,
                              n_save=0, out_dir=args.outdir,
                              compute_slow_metrics=args.compute_hd95, max_visualize=16)
 

@@ -1,6 +1,6 @@
 data:
-  root: "data"                # 项目相对路径或绝对路径
-  datasets: ["bladder","CVC-ClinicDB","ISIC2018","Kvasir-SEG","Kvasir-sessile"]
+  root: "data"
+  datasets: ["bladder","CVC-ClinicDB","ISIC2018","Kvasir-SEG"]
   img_size: [512, 512]
 
 model:
@@ -11,22 +11,16 @@ model:
   norm: "in"
 
 train:
-  epochs: 50
-  batch_size: 8  # 双卡时可以增加到8-16，单卡AMP可以用6-8
-  num_workers: 8  # 双卡时增加workers
+  epochs: 60
+  batch_size: 10
+  num_workers: 10
   lr: 0.0001
-  use_amp: true   # 启用AMP
+  use_amp: true
   log_every: 20
-  # scheduler: null   # or {step_size:10, gamma:0.1}
-  scheduler: # 可选
+  labeled_frac: 0.1
+  scheduler:
     step_size: 15
     gamma: 0.1
-  # CPS配置
-  cps:
-    enabled: true  # 是否启用CPS（单卡训练默认关闭，需要时手动开启）
-    lambda: 1.0     # CPS权重λ
-    labeled_frac: 0.25 # 每个batch中有监督样本比例
-    pseudo_logit_threshold: 0.0  # 伪标签的logit阈值（默认0.0，等价sigmoid 0.5）
 
 loss:
   type: "dice_bce"
@@ -36,3 +30,104 @@ loss:
 
 out_dir: "checkpoints"
 device: "cuda"
+
+training_method: "cps"
+method_configs:
+  full_supervision:
+    enabled: true
+  cps:
+    enabled: true
+    lambda: 1.5
+    pseudo_logit_threshold: 0.0
+  uamt:
+    enabled: true
+    minibatch_size: 2
+    consistency_weight: 0.1
+    losses:
+      supervised: "dice_bce"
+      consistency: "mse"
+    consistency:
+      mode: "mse"         # mse 或 ce
+      activation: "sigmoid" # sigmoid 或 softmax
+    rampup:
+      type: "sigmoid"
+      length: "auto"
+      uncertainty_threshold_base: 0.75
+      uncertainty_threshold_scale: 0.25
+      log_base: 2.0
+    optimizer:
+      type: "adam"
+      weight_decay: 0.0
+      betas: [0.9, 0.999]
+      eps: 1e-8
+      lr_override: null
+    scheduler:
+      type: "poly"
+      exponent: 0.9
+    ema:
+      momentum: 0.999
+      update_unit: "epoch"
+    sharpening:
+      temperature: 0.1
+    weighting:
+      distdw_momentum: 0.99
+      diffdw_accumulate_iters: 50
+      winner_distdw_momentum: 0.99
+      winner_diffdw_accumulate_iters: 50
+    uncertainty:
+      apply_mask: true
+      use_saliency_mask: false
+    num_classes_override: null
+    patch:
+      size: 512
+      stride: 256
+  bcp:
+    enabled: true
+    eval_target: "student"
+    mode: "2d"
+    num_classes_override: 1
+    pretrain:
+      enabled: true
+      epochs: 20
+      optimizer:
+        type: "adam"
+        lr: 0.0001
+        weight_decay: 0.0
+        betas: [0.9, 0.999]
+        eps: 1e-8
+      scheduler:
+        type: "step"
+        step_size: 15
+        gamma: 0.1
+    self_train:
+      epochs: 60
+      ema_momentum: 0.99
+      unlabeled_weight: 0.5
+      optimizer:
+        type: "adam"
+        lr: 0.0001
+        weight_decay: 0.0
+        betas: [0.9, 0.999]
+        eps: 1e-8
+      scheduler:
+        type: "step"
+        step_size: 15
+        gamma: 0.1
+      consistency:
+        weight: 0.1
+        rampup_length: 200
+    batch:
+      use_global: true
+    mask:
+      type: "random"
+      size_ratio: 0.6667
+      grid_s_param: 6
+    pseudo_label:
+      use_lcc: true
+      threshold: 0.5
+    patch:
+      size_2d: [512, 512]
+      size_3d: [112, 112, 80]
+    labeled_selection:
+      labelnum: null
+      labeled_frac: 0.1

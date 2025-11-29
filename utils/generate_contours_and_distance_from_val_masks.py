@@ -166,13 +166,15 @@ def process_one_masks_png(png_path: str, n_cols: int = 4, threshold: int = 128,
     new_cells = []
     for cell in cells:
         orig, gt_mask_img, pred_mask_img = _split_cell_into_subimages(cell)
-        # 与 generate_contours_from_val_masks.py 对齐的清理流程
+        # 清理流程（按要求调整顺序）：二值化 → 去小块 → 闭合 → 填孔 → 再去小块
         pred_bin = _rgb_mask_to_binary(pred_mask_img, threshold=threshold)
-        if close_radius and close_radius > 0:
-            pred_bin = _closing(pred_bin, radius=close_radius)
         if small_obj_min and small_obj_min > 0:
             pred_bin = _remove_small_components(pred_bin, min_size=small_obj_min)
+        if close_radius and close_radius > 0:
+            pred_bin = _closing(pred_bin, radius=close_radius)
         pred_bin = _fill_holes(pred_bin)
+        if small_obj_min and small_obj_min > 0:
+            pred_bin = _remove_small_components(pred_bin, min_size=small_obj_min)
 
         # 轮廓图（来自清理后的掩码）
         contour_img = Image.fromarray(_make_contour(pred_bin, thickness=contour_width), mode='L').convert('RGB')

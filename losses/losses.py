@@ -140,3 +140,52 @@ def get_loss(cfg=None):
     if t == 'dice':
         return DiceLoss(smooth=cfg.get('dice_smooth',1.0))
     raise ValueError("unknown loss type: "+str(t))
+
+class MaskedBinaryBCEWithLogits(nn.Module):
+    def __init__(self, pos_weight=None):
+        super().__init__()
+        if pos_weight is not None:
+            pos_weight = torch.tensor(pos_weight)
+        self.crit = nn.BCEWithLogitsLoss(pos_weight=pos_weight, reduction='none')
+    def forward(self, logits, targets, mask):
+        if targets.dim() == 3:
+            targets = targets.unsqueeze(1).float()
+        else:
+            targets = targets.float()
+        if mask.dim() == 3:
+            m = mask.unsqueeze(1).float()
+        else:
+            m = mask.float()
+        loss = self.crit(logits, targets)
+        loss = (loss * m).sum() / (m.sum() + 1e-16)
+        return loss
+
+class MaskedDiceLoss(nn.Module):
+    def __init__(self, smooth=1.0):
+        super().__init__()
+        self.smooth = float(smooth)
+    def forward(self, logits, targets, mask):
+        probs, t = _flatten_probs_and_targets_from_logits(logits, targets)
+        N, C, H, W = probs.shape
+        if mask.dim() == 3:
+            m = mask.unsqueeze(1).float().expand(N, C, H, W)
+        else:
+            m = mask.float().expand(N, C, H, W)
+        probs_flat = (probs * m).view(N, C, -1)
+        t_flat = (t * m).view(N, C, -1)
+        inter = (probs_flat * t_flat).sum(-1)
+        union = (probs_flat + t_flat).sum(-1)
+        dice_score = (2. * inter + self.smooth) / (union + self.smooth)
+        dice_loss = 1. - dice_score
+        return dice_loss.mean()
+
+class MaskedDiceBCE(nn.Module):
+    def __init__(self, alpha=1.0, dice_smooth=1.0, pos_weight=None):
+        super().__init__()
+        self.bce = MaskedBinaryBCEWithLogits(pos_weight=pos_weight)
+        self.dice = MaskedDiceLoss(smooth=dice_smooth)
+        self.alpha = alpha
+    def forward(self, logits, targets, mask):
+        b = self.bce(logits, targets, mask)
+        d = self.dice(logits, targets, mask)
+        return b + self.alpha * d

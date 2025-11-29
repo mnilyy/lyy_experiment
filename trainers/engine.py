@@ -316,7 +316,8 @@ def train_one_epoch_cps_binary(model, device, loader, optimizer, loss_fn, scaler
     # CPS 损失函数 (固定使用 BCEWithLogitsLoss)
     cps_loss_fn = torch.nn.BCEWithLogitsLoss()
 
-    pbar = tqdm(enumerate(loader), total=len(loader), desc='train_cps', ncols=140)
+    is_main_process = (not torch.distributed.is_initialized()) or (torch.distributed.get_rank() == 0)
+    pbar = tqdm(enumerate(loader), total=len(loader), desc='train_cps', ncols=140) if is_main_process else enumerate(loader)
     for i, batch in pbar:
         imgs, masks, _ = batch
         imgs = imgs.to(device, non_blocking=True)
@@ -349,16 +350,13 @@ def train_one_epoch_cps_binary(model, device, loader, optimizer, loss_fn, scaler
                 else:
                     sup_loss = torch.tensor(0.0, device=device)
                 
-                # 2. CPS 损失 (在所有数据上，遵循原始实现)
-                # 生成伪标签 (硬标签，使用logit域阈值)
+                # 2. CPS 损失在全部样本上（对齐原始CPS实现）
                 with torch.no_grad():
                     pseudo1 = (logits1_all.detach() >= pseudo_logit_threshold).float()
                     pseudo2 = (logits2_all.detach() >= pseudo_logit_threshold).float()
-                
-                # 交叉监督: branch1 用 pseudo2 监督, branch2 用 pseudo1 监督
                 cps_loss1 = cps_loss_fn(logits1_all, pseudo2)
                 cps_loss2 = cps_loss_fn(logits2_all, pseudo1)
-                cps_loss = cps_loss1 + cps_loss2  # 改为求和，不除以2
+                cps_loss = cps_loss1 + cps_loss2
                 
                 # 3. 总损失
                 total_loss = sup_loss + cps_lambda * cps_loss
@@ -396,10 +394,10 @@ def train_one_epoch_cps_binary(model, device, loader, optimizer, loss_fn, scaler
             total_loss.backward()
             optimizer.step()
 
-        # 计算 Dice (使用分支1在有监督数据上)
+        # 计算 Dice (使用分支1在有监督数据上，避免重复前向)
         with torch.no_grad():
             if labeled_size > 0:
-                logits1_lab_eval = model(imgs_lab, branch='branch1')
+                logits1_lab_eval = logits1_all[:labeled_size]
                 probs = torch.sigmoid(logits1_lab_eval)
                 preds = (probs > 0.5).long()
                 batch_dice = dice_score(preds, masks_lab)

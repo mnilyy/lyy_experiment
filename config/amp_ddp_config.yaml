@@ -1,6 +1,7 @@
 data:
   root: "data"
-  datasets: ["bladder","CVC-ClinicDB","ISIC2018","Kvasir-SEG","Kvasir-sessile"]
+  # datasets: ["bladder","CVC-ClinicDB","ISIC2018","Kvasir-SEG","Kvasir-sessile"]
+  datasets: ["bladder","ISIC2018","Kvasir-SEG"]
   img_size: [512, 512]
 
 model:

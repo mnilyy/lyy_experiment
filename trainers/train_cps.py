@@ -18,7 +18,9 @@ import time
 import torch
 import torch.distributed as dist
 import glob
-from torch.cuda.amp import GradScaler
+import csv
+from utils.seed import set_seed, seed_worker, create_generator
+
 from torch.utils.data import DataLoader
 from torch.utils.data.distributed import DistributedSampler
 from torch.nn.parallel import DistributedDataParallel as DDP
@@ -52,12 +54,14 @@ def cleanup_ddp():
 
 def parse_args():
     p = argparse.ArgumentParser()
-    p.add_argument('--config', default='config/amp_ddp_config.yaml', help='path to config yaml')
+    p.add_argument('--config', default='config/default.yaml', help='path to config yaml')
     p.add_argument('--dataset', action='append', help='dataset name to train; if omitted trains all datasets from config')
     p.add_argument('--out_root', default=None, help='root folder to save checkpoints (overrides config.train.out_dir if provided)')
     p.add_argument('--resume', default=None, help='optional checkpoint path to resume (applied per-dataset if provided path contains {dataset})')
     p.add_argument('--max_samples', type=int, default=None, help='limit number of samples in dataset (for fast debugging)')
     p.add_argument('--num_workers', type=int, default=None, help='override num_workers from config')
+    p.add_argument('--device', type=int, default=1, help='CUDA device index to use when not using DDP')
+    p.add_argument('--seed', type=int, default=42, help='random seed for reproducible runs')
     return p.parse_args()
 
 def load_config(path):
@@ -65,19 +69,21 @@ def load_config(path):
         return yaml.safe_load(f)
 
 def build_dataloader_for_dataset(ds_dir, split, img_size, batch_size, num_workers, max_samples=None, 
-                                shuffle=False, pipeline=None, is_distributed=False, world_size=1):
+                                shuffle=False, pipeline=None, is_distributed=False, world_size=1, seed=42):
     """构建数据加载器，支持DDP"""
     ds = BasenameSegDataset(ds_dir, split=split, img_size=tuple(img_size), max_samples=max_samples, pipeline=pipeline)
     
     # DDP模式下使用DistributedSampler
     sampler = None
     if is_distributed and split == 'train':
-        sampler = DistributedSampler(ds, num_replicas=world_size, shuffle=shuffle)
+        sampler = DistributedSampler(ds, num_replicas=world_size, shuffle=shuffle, seed=seed)
         shuffle = False  # 使用sampler时不能同时设置shuffle
     
     loader = DataLoader(ds, batch_size=batch_size, shuffle=shuffle, sampler=sampler,
                         num_workers=num_workers, pin_memory=True,
-                        drop_last=(split=='train'))
+                        drop_last=(split=='train'),
+                        worker_init_fn=seed_worker,
+                        generator=create_generator(seed))
     return ds, loader
 
 # CPS训练的数据增强管道
@@ -95,7 +101,12 @@ def main():
     
     # 设置DDP
     rank, world_size, local_rank, is_distributed = setup_ddp()
-    device = torch.device(f'cuda:{local_rank}')
+    if is_distributed:
+        device = torch.device(f'cuda:{local_rank}')
+    else:
+        device = torch.device(f'cuda:{args.device}') if torch.cuda.is_available() else torch.device('cpu')
+        if torch.cuda.is_available():
+            torch.cuda.set_device(args.device)
     
     # 只在主进程打印信息
     is_main_process = rank == 0
@@ -106,19 +117,29 @@ def main():
         if is_distributed:
             print(f"Multi-GPU DDP CPS training with {world_size} GPUs")
         else:
-            print("Single GPU CPS training")
+            print(f"Single GPU CPS training on cuda:{args.device}" if torch.cuda.is_available() else "Single CPU training")
     
+    set_seed(args.seed, deterministic=False)
     cfg = load_config(args.config)
 
-    # 检查CPS配置
-    cps_cfg = cfg.get('train', {}).get('cps', {})
-    if not cps_cfg.get('enabled', False):
-        raise RuntimeError("CPS is not enabled in config. Please set train.cps.enabled: true")
-    
     if is_main_process:
+        os.makedirs('logs', exist_ok=True)
+        global_log_path = os.path.join('logs', 'cps_training_log.csv')
+        if not os.path.isfile(global_log_path):
+            with open(global_log_path, 'w', newline='', encoding='utf-8') as f:
+                writer = csv.writer(f)
+                writer.writerow(['dataset','epoch','train_dice','val_dice','seed'])
+
+    training_method = cfg.get('training_method', None)
+    cps_cfg = cfg.get('method_configs', {}).get('cps', cfg.get('train', {}).get('cps', {}))
+    if not cps_cfg.get('enabled', False):
+        raise RuntimeError("CPS is not enabled in config. Set method_configs.cps.enabled: true (or train.cps.enabled for legacy configs)")
+    if is_main_process:
+        if training_method:
+            print(f"Training method (config): {training_method}")
         print(f"CPS Configuration:")
         print(f"  - lambda: {cps_cfg.get('lambda', 1.0)}")
-        print(f"  - labeled_frac: {cps_cfg.get('labeled_frac', 0.5)}")
+        print(f"  - labeled_frac: {train_cfg.get('labeled_frac', 0.1)}")
         print(f"  - pseudo_logit_threshold: {cps_cfg.get('pseudo_logit_threshold', 0.0)}")
 
     data_root = cfg['data']['root']
@@ -151,12 +172,12 @@ def main():
             train_ds, train_loader = build_dataloader_for_dataset(
                 ds_dir, 'train', img_size, batch_size, num_workers, 
                 max_samples=args.max_samples, shuffle=True, pipeline=cps_pipeline,
-                is_distributed=is_distributed, world_size=world_size
+                is_distributed=is_distributed, world_size=world_size, seed=args.seed
             )
             val_ds, val_loader = build_dataloader_for_dataset(
                 ds_dir, 'test', img_size, batch_size, num_workers, 
                 max_samples=None, shuffle=False,
-                is_distributed=False, world_size=world_size  # 验证不使用分布式
+                is_distributed=False, world_size=world_size, seed=args.seed  # 验证不使用分布式
             )
         except FileNotFoundError as e:
             if is_main_process:
@@ -208,11 +229,16 @@ def main():
         if is_distributed:
             dist.barrier()
 
-        # optionally resume (只在主进程处理)
-        if args.resume and is_main_process:
-            resume_path = args.resume.format(dataset=ds_name) if '{dataset' in args.resume else args.resume
-            if os.path.isfile(resume_path):
-                print("Resuming CPS training from:", resume_path)
+        # optionally resume (所有进程加载，主进程打印)
+        if args.resume:
+            resume_path = args.resume.format(dataset=ds_name) if '{dataset}' in args.resume else args.resume
+            exists = os.path.isfile(resume_path)
+            if is_main_process:
+                if exists:
+                    print("Resuming CPS training from:", resume_path)
+                else:
+                    print(f"[WARN] resume path not found: {resume_path} (continuing from scratch)")
+            if exists:
                 ckpt = torch.load(resume_path, map_location=device)
                 st = None
                 for cand in ('model_state','state_dict','model_state_dict','model','state'):
@@ -220,26 +246,19 @@ def main():
                         st = ckpt[cand]; break
                 if st is None and isinstance(ckpt, dict):
                     st = ckpt
-                if st is not None:
-                    # strip module. prefix for compatibility
-                    newst = {}
-                    for k,v in st.items():
-                        newst[k[len('module.'):]] = v if k.startswith('module.') else v
-                    
-                    # 加载到正确的模型
-                    target_model = model.module if is_distributed else model
-                    target_model.load_state_dict(newst, strict=False)
-                    print("Loaded state dict (resume CPS).")
-                else:
-                    print("[WARN] resume file had no model state dict; skipping load.")
-            else:
-                print(f"[WARN] resume path not found: {resume_path} (continuing from scratch)")
+                newst = {}
+                for k,v in st.items():
+                    newst[k[len('module.'):]] = v if k.startswith('module.') else v
+                target_model = model.module if is_distributed else model
+                target_model.load_state_dict(newst, strict=False)
 
         # 同步模型状态到所有进程
         if is_distributed:
             dist.barrier()
 
         best_metric = -1.0
+        best_epoch = None
+        best_train_dice = None
         start_epoch = 1
         
         # 清理旧的checkpoint文件 (只在主进程执行)
@@ -270,7 +289,7 @@ def main():
             train_res = train_one_epoch_cps_binary(
                 model, device, train_loader, optimizer, loss_fn, 
                 cps_lambda=cps_cfg.get('lambda', 1.0),
-                labeled_frac=cps_cfg.get('labeled_frac', 0.5),
+                labeled_frac=train_cfg.get('labeled_frac', 0.1),
                 pseudo_logit_threshold=cps_cfg.get('pseudo_logit_threshold', 0.0),
                 scaler=scaler, 
                 log_every=train_cfg.get('log_every', 50)
@@ -296,6 +315,9 @@ def main():
                 val_res = validate_one_epoch(val_model, device, val_loader, loss_fn, n_save=0,
                                            out_dir=os.path.join(ds_out, 'val'), compute_slow_metrics=False, max_visualize=16)
                 print(f"[{ds_name}] Val  : loss={val_res['loss']:.4f} dice={val_res['dice']:.4f} time={val_res['time']:.1f}s")
+                with open(global_log_path, 'a', newline='', encoding='utf-8') as f:
+                    writer = csv.writer(f)
+                    writer.writerow([ds_name, epoch, train_res['dice'], val_res.get('dice', -1.0), args.seed])
             else:
                 val_res = {'dice': -1.0}  # 非主进程的占位值
 
@@ -310,6 +332,8 @@ def main():
                 # 保存最佳模型
                 if val_res.get('dice', -1.0) > best_metric:
                     best_metric = val_res['dice']
+                    best_epoch = epoch
+                    best_train_dice = train_res['dice']
                     best_path = os.path.join(ds_out, 'best_cps.pth')
                     torch.save(state, best_path)
                     print(f"[{ds_name}] New best CPS dice={best_metric:.4f}. Saved {best_path}")
@@ -326,6 +350,10 @@ def main():
         # end dataset training
         if is_main_process:
             print(f"\nFinished CPS training dataset: {ds_name}. Best dice = {best_metric:.4f}")
+            # 追加每个数据集的最佳验证记录到CSV（最后一行摘要）
+            with open(global_log_path, 'a', newline='', encoding='utf-8') as f:
+                writer = csv.writer(f)
+                writer.writerow([ds_name, 'best', best_train_dice if best_train_dice is not None else '', best_metric, args.seed])
 
     # 清理DDP
     cleanup_ddp()

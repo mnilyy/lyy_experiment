@@ -173,13 +173,13 @@ def main():
             print("Model params:", model_for_params.num_params())
 
         # loss, optimizer, scheduler
-        loss_cfg = cfg.get('loss', None)
-        loss_fn = get_loss(loss_cfg)
-        optimizer = torch.optim.Adam(model.parameters(), lr=lr)
-        scheduler = None
-        if train_cfg.get('scheduler', None):
-            sch = train_cfg['scheduler']
-            scheduler = torch.optim.lr_scheduler.StepLR(optimizer, step_size=sch.get('step_size',10), gamma=sch.get('gamma',0.1))
+    loss_cfg = cfg.get('loss', None)
+    loss_fn = get_loss(loss_cfg)
+    optimizer = torch.optim.Adam(model.parameters(), lr=lr)
+    scheduler = None
+    if train_cfg.get('scheduler', None):
+        sch = train_cfg['scheduler']
+        scheduler = torch.optim.lr_scheduler.StepLR(optimizer, step_size=sch.get('step_size',10), gamma=sch.get('gamma',0.1))
 
         # AMP scaler
         scaler = torch.amp.GradScaler('cuda') if train_cfg.get('use_amp', False) else None

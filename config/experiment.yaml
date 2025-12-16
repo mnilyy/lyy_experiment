@@ -1,0 +1,119 @@
+version: 2
+
+model:
+  in_channels: 3
+  num_classes: 1
+  base_c: 64
+  bilinear: true
+  norm: "in"
+
+device: "cuda"
+
+data:
+  root: "data"
+  datasets: ["bladder","CVC-ClinicDB","ISIC2018","Kvasir-SEG"]
+  img_size: [512, 512]
+  mean: [0.0, 0.0, 0.0]
+  std: [1.0, 1.0, 1.0]
+  splits:
+    # default_eval_source: "val"
+    two_stream_lists:
+      enabled: false
+      labeled_list_pattern: "train_labeled_{ratio}"
+      unlabeled_list_pattern: "train_unlabeled_{ratio}"
+      active_ratio: 5
+      available_ratios: [5, 10, 20]
+      val_list_key: "val"
+      test_list_key: "test"
+
+dataloader:
+  two_stream:
+    enabled: false
+    labeled_bs: 4
+    policy: "balanced_two_stream"
+    oversampling:
+      enabled: true
+      target_len: "max_samples"
+      mode: "uniform_extend"
+  ddp_sampler:
+    drop_last: true
+    set_epoch_each_epoch: true
+    shuffle_on_train: true
+
+optimizer:
+  # type: "sgd"
+  momentum: 0.9
+  weight_decay: 1e-4
+  # bn_no_decay: true
+
+train:
+  # epochs: 34
+  max_iters: 15000
+  batch_size: 8
+  num_workers: 16
+  lr: 0.0025
+  scheduler:
+    type: "warmup_poly"
+    unit: "iter"
+    warmup_iters: 1500
+    lr_power: 0.9
+  validate:
+    unit: "iter"
+    every: 200
+  test:
+    when: "after_training"
+    selection: "best_on_val"
+  use_amp: true
+  log_every: 50
+  seed: 42
+
+# evaluation:
+#   metrics: ["dice","iou"]
+#   slow_metrics:
+#     enabled: false
+#     types: ["hd95","assd"]
+#   save:
+#     per_sample_csv: true
+#     overlays: true
+#     masks_grid: true
+#   naming:
+#     val_csv: "val_metrics_epoch.csv"
+#     test_csv: "test_metrics_epoch.csv"
+#     val_overlay: "val_overlays.png"
+#     test_overlay: "test_overlays.png"
+#     val_masks: "val_masks.png"
+#     test_masks: "test_masks.png"
+
+# ddp:
+#   backend: "nccl"
+#   world_size: 1，这个参数没有传到训练脚本里去，后续需要检查训练脚本里是怎么获取world_size这一参数的
+#   torchrun_env: true
+#   only_main_process_eval_and_save: true
+#   scale_lr_with_world_size: true
+
+methods:
+  active: ["cps"]
+  supervised:
+    loss:
+      supervised:
+        type: "dice_bce"
+        alpha: 1.0
+        dice_smooth: 1.0
+        pos_weight: null
+    output:
+      out_dir: "checkpoints_supervised"
+  cps:
+    loss:
+      supervised:
+        type: "dice_bce"
+        alpha: 1.0
+        dice_smooth: 1.0
+        pos_weight: null
+      cps:
+        type: "bce_logits"
+        weight: 1.5
+        pseudo_label:
+          domain: "logit"
+          threshold: 0.0
+    output:
+      out_dir: "checkpoints_cps"

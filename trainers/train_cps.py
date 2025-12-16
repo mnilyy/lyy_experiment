@@ -28,8 +28,8 @@ from torch.nn.parallel import DistributedDataParallel as DDP
 from datasets.dataset import BasenameSegDataset
 from models.dual_unet import DualUNet
 from losses.losses import get_loss
-from trainers.engine import train_one_epoch_cps_binary, validate_one_epoch
-from datasets.transforms import build_pipeline_from_list, A_Resize, A_HFlip, A_Normalize, A_ToTensorV2, A_VFlip
+from trainers.engine import validate_one_epoch, dice_score
+from datasets.transforms import build_pipeline_from_list, A_Resize, A_HFlip, A_Normalize, A_ToTensorV2, A_VFlip, default_train_pipeline
 
 def setup_ddp():
     """初始化DDP环境"""
@@ -54,59 +54,56 @@ def cleanup_ddp():
 
 def parse_args():
     p = argparse.ArgumentParser()
-    p.add_argument('--config', default='config/default.yaml', help='path to config yaml')
+    p.add_argument('--config', default='config/experiment.yaml', help='path to config yaml')
     p.add_argument('--dataset', action='append', help='dataset name to train; if omitted trains all datasets from config')
     p.add_argument('--out_root', default=None, help='root folder to save checkpoints (overrides config.train.out_dir if provided)')
     p.add_argument('--resume', default=None, help='optional checkpoint path to resume (applied per-dataset if provided path contains {dataset})')
     p.add_argument('--max_samples', type=int, default=None, help='limit number of samples in dataset (for fast debugging)')
     p.add_argument('--num_workers', type=int, default=None, help='override num_workers from config')
-    p.add_argument('--device', type=int, default=1, help='CUDA device index to use when not using DDP')
+    p.add_argument('--device', type=int, default=0, help='CUDA device index to use when not using DDP')
     p.add_argument('--seed', type=int, default=42, help='random seed for reproducible runs')
+    p.add_argument('--gpus', default=None, help='Comma-separated GPU ids for DDP, length must equal world_size')
+    p.add_argument('--sup_ratio', type=int, default=None, help='labeled ratio to select lists, e.g., 5/10/20')
     return p.parse_args()
 
 def load_config(path):
     with open(path, 'r', encoding='utf-8') as f:
         return yaml.safe_load(f)
 
-def build_dataloader_for_dataset(ds_dir, split, img_size, batch_size, num_workers, max_samples=None, 
-                                shuffle=False, pipeline=None, is_distributed=False, world_size=1, seed=42):
-    """构建数据加载器，支持DDP"""
-    ds = BasenameSegDataset(ds_dir, split=split, img_size=tuple(img_size), max_samples=max_samples, pipeline=pipeline)
-    
-    # DDP模式下使用DistributedSampler
+def build_dataloader_for_dataset(ds_dir, split, img_size, batch_size, num_workers, max_samples=None,
+                                shuffle=False, drop_last=None, pipeline=None, is_distributed=False, world_size=1, seed=42,
+                                mean=None, std=None):
+    ds = BasenameSegDataset(ds_dir, split=split, img_size=tuple(img_size) if img_size else None,
+                            max_samples=max_samples, pipeline=pipeline, mean=mean, std=std)
     sampler = None
+    dl_drop = drop_last if drop_last is not None else (split == 'train')
     if is_distributed and split == 'train':
-        sampler = DistributedSampler(ds, num_replicas=world_size, shuffle=shuffle, seed=seed)
-        shuffle = False  # 使用sampler时不能同时设置shuffle
-    
+        sampler = DistributedSampler(ds, num_replicas=world_size, shuffle=shuffle, drop_last=False)
+        shuffle = False
     loader = DataLoader(ds, batch_size=batch_size, shuffle=shuffle, sampler=sampler,
-                        num_workers=num_workers, pin_memory=True,
-                        drop_last=(split=='train'),
-                        worker_init_fn=seed_worker,
-                        generator=create_generator(seed))
+                        num_workers=num_workers, pin_memory=True, drop_last=dl_drop,
+                        worker_init_fn=seed_worker, generator=create_generator(seed))
     return ds, loader
 
-# CPS训练的数据增强管道
-cps_train_transforms = [
-    A_HFlip(p=0.5),              # 水平翻转，概率0.5
-    A_VFlip(p=0.5),              # 垂直翻转，概率0.5
-    A_Resize(512, 512),          # 调整大小
-    A_Normalize(mean=(0.0,0.0,0.0), std=(1.0,1.0,1.0)),  # 归一化
-    A_ToTensorV2()               # 转为张量
-]
-cps_pipeline = build_pipeline_from_list(cps_train_transforms)
+
 
 def main():
     args = parse_args()
     
-    # 设置DDP
     rank, world_size, local_rank, is_distributed = setup_ddp()
     if is_distributed:
-        device = torch.device(f'cuda:{local_rank}')
+        gpu_arg = args.gpus
+        if gpu_arg is not None:
+            gpu_ids = [int(x) for x in str(gpu_arg).split(',') if x.strip() != '']
+            if len(gpu_ids) != world_size:
+                raise ValueError('--gpus 长度必须等于 world_size')
+        else:
+            gpu_ids = list(range(world_size))
+        selected_gpu = int(gpu_ids[local_rank])
+        torch.cuda.set_device(selected_gpu)
+        device = torch.device(f'cuda:{selected_gpu}')
     else:
         device = torch.device(f'cuda:{args.device}') if torch.cuda.is_available() else torch.device('cpu')
-        if torch.cuda.is_available():
-            torch.cuda.set_device(args.device)
     
     # 只在主进程打印信息
     is_main_process = rank == 0
@@ -128,19 +125,19 @@ def main():
         if not os.path.isfile(global_log_path):
             with open(global_log_path, 'w', newline='', encoding='utf-8') as f:
                 writer = csv.writer(f)
-                writer.writerow(['dataset','epoch','train_dice','val_dice','seed'])
+                writer.writerow(['dataset','seed','iter','train_dice_200','val_dice'])
 
-    training_method = cfg.get('training_method', None)
-    cps_cfg = cfg.get('method_configs', {}).get('cps', cfg.get('train', {}).get('cps', {}))
-    if not cps_cfg.get('enabled', False):
-        raise RuntimeError("CPS is not enabled in config. Set method_configs.cps.enabled: true (or train.cps.enabled for legacy configs)")
+    methods_cfg = cfg.get('methods', {}) or {}
+    methods_active = methods_cfg.get('active', []) or []
+    if 'cps' not in methods_active:
+        raise RuntimeError('methods.active 未包含 cps，无法运行 train_cps')
+    cps_cfg = methods_cfg.get('cps', {}) or {}
     if is_main_process:
-        if training_method:
-            print(f"Training method (config): {training_method}")
-        print(f"CPS Configuration:")
-        print(f"  - lambda: {cps_cfg.get('lambda', 1.0)}")
-        print(f"  - labeled_frac: {train_cfg.get('labeled_frac', 0.1)}")
-        print(f"  - pseudo_logit_threshold: {cps_cfg.get('pseudo_logit_threshold', 0.0)}")
+        print("CPS Configuration:")
+        loss_cps = (cps_cfg.get('loss', {}) or {}).get('cps', {}) or {}
+        pseudo = loss_cps.get('pseudo_label', {}) or {}
+        print(f"  - cps.weight: {loss_cps.get('weight', 1.0)}")
+        print(f"  - pseudo_label.threshold: {pseudo.get('threshold', 0.0)}")
 
     data_root = cfg['data']['root']
     cfg_datasets = cfg['data'].get('datasets', [])
@@ -149,13 +146,40 @@ def main():
         raise RuntimeError("No datasets specified (either provide --dataset or set data.datasets in config).")
 
     img_size = tuple(cfg['data'].get('img_size')) if cfg['data'].get('img_size') else None
+    data_mean = cfg['data'].get('mean', [0.0, 0.0, 0.0])
+    data_std = cfg['data'].get('std', [1.0, 1.0, 1.0])
     train_cfg = cfg.get('train', {})
     batch_size = train_cfg.get('batch_size', 4)
     num_workers_cfg = train_cfg.get('num_workers', 4)
     num_workers = args.num_workers if args.num_workers is not None else num_workers_cfg
     epochs = train_cfg.get('epochs', 10)
     lr = train_cfg.get('lr', 1e-4)
-    out_root = args.out_root if args.out_root is not None else cfg.get('out_dir', 'checkpoints_cps')
+    if is_distributed: lr = lr * world_size
+    out_root = args.out_root if args.out_root is not None else (methods_cfg.get('cps', {}).get('output', {}).get('out_dir', 'checkpoints_cps'))
+    dloader_cfg = cfg.get('dataloader', {}) or {}
+    ddp_cfg = dloader_cfg.get('ddp_sampler', {}) or {}
+    shuffle_on_train = bool(ddp_cfg.get('shuffle_on_train', True))
+    drop_last_train = bool(ddp_cfg.get('drop_last', False))
+    set_epoch_each_epoch = bool(ddp_cfg.get('set_epoch_each_epoch', True))
+    two_stream_cfg = dloader_cfg.get('two_stream', {}) or {}
+    labeled_bs = int(two_stream_cfg.get('labeled_bs', batch_size // 2))
+    if labeled_bs <= 0 or labeled_bs > batch_size:
+        raise ValueError(f"Invalid labeled_bs={labeled_bs}, must be in (0, batch_size={batch_size}]")
+    unlabeled_bs = batch_size - labeled_bs
+    if unlabeled_bs <= 0:
+        raise ValueError(f"Invalid unlabeled_bs={unlabeled_bs}, batch_size must be greater than labeled_bs={labeled_bs}")
+    two_lists = cfg['data']['splits']['two_stream_lists']
+    available = two_lists.get('available_ratios', None)
+    active_ratio = two_lists.get('active_ratio', None)
+    ratio = args.sup_ratio if args.sup_ratio is not None else active_ratio
+    if ratio is None:
+        raise RuntimeError('No sup_ratio provided and active_ratio missing in config')
+    if available is not None and int(ratio) not in [int(x) for x in available]:
+        raise ValueError(f"sup_ratio {ratio} not in available {available}")
+    labeled_key = two_lists['labeled_list_pattern'].format(ratio=int(ratio))
+    unlabeled_key = two_lists['unlabeled_list_pattern'].format(ratio=int(ratio))
+    val_key = two_lists.get('val_list_key', 'val')
+    test_key = two_lists.get('test_list_key', 'test')
 
     for ds_name in datasets_to_run:
         ds_dir = os.path.join(data_root, ds_name)
@@ -167,17 +191,32 @@ def main():
         if is_main_process:
             print(f"\n=== CPS TRAINING dataset: {ds_name} ===")
         
-        # build datasets + loaders
+        # build two-stream datasets + loaders
+        train_pipeline = default_train_pipeline(img_size, mean=data_mean, std=data_std)
         try:
-            train_ds, train_loader = build_dataloader_for_dataset(
-                ds_dir, 'train', img_size, batch_size, num_workers, 
-                max_samples=args.max_samples, shuffle=True, pipeline=cps_pipeline,
-                is_distributed=is_distributed, world_size=world_size, seed=args.seed
+            labeled_ds, labeled_loader = build_dataloader_for_dataset(
+                ds_dir, labeled_key, img_size, labeled_bs, num_workers,
+                max_samples=args.max_samples, shuffle=shuffle_on_train, drop_last=drop_last_train,
+                pipeline=train_pipeline, is_distributed=is_distributed, world_size=world_size, seed=args.seed,
+                mean=data_mean, std=data_std
+            )
+            unlabeled_ds, unlabeled_loader = build_dataloader_for_dataset(
+                ds_dir, unlabeled_key, img_size, unlabeled_bs, num_workers,
+                max_samples=args.max_samples, shuffle=shuffle_on_train, drop_last=drop_last_train,
+                pipeline=train_pipeline, is_distributed=is_distributed, world_size=world_size, seed=args.seed,
+                mean=data_mean, std=data_std
             )
             val_ds, val_loader = build_dataloader_for_dataset(
-                ds_dir, 'test', img_size, batch_size, num_workers, 
-                max_samples=None, shuffle=False,
-                is_distributed=False, world_size=world_size, seed=args.seed  # 验证不使用分布式
+                ds_dir, val_key, img_size, batch_size, num_workers,
+                max_samples=None, shuffle=False, drop_last=False,
+                pipeline=None, is_distributed=False, world_size=world_size, seed=args.seed,
+                mean=data_mean, std=data_std
+            )
+            test_ds, test_loader = build_dataloader_for_dataset(
+                ds_dir, test_key, img_size, batch_size, num_workers,
+                max_samples=None, shuffle=False, drop_last=False,
+                pipeline=None, is_distributed=False, world_size=world_size, seed=args.seed,
+                mean=data_mean, std=data_std
             )
         except FileNotFoundError as e:
             if is_main_process:
@@ -185,7 +224,7 @@ def main():
             continue
 
         if is_main_process:
-            print(f"Loaded {ds_name}: train={len(train_ds)}  val={len(val_ds)}")
+            print(f"Loaded {ds_name}: train_labeled={len(labeled_ds)}  train_unlabeled={len(unlabeled_ds)}  val={len(val_ds)}  test={len(test_ds)}")
 
         # DualUNet model for CPS
         model_cfg = cfg.get('model', {})
@@ -196,24 +235,24 @@ def main():
                         norm=model_cfg.get('norm', 'in'))
         model = model.to(device)
         
-        # DDP包装模型
+        if is_distributed and model_cfg.get('norm', 'in') == 'bn':
+            model = torch.nn.SyncBatchNorm.convert_sync_batchnorm(model)
         if is_distributed:
-            model = DDP(model, device_ids=[local_rank], output_device=local_rank)
+            model = DDP(model, device_ids=[selected_gpu], output_device=selected_gpu)
             if is_main_process:
-                print(f"DualUNet wrapped with DDP on device {local_rank}")
-        
+                print(f"DualUNet wrapped with DDP on device {selected_gpu}")
         if is_main_process:
             model_for_params = model.module if is_distributed else model
             print("DualUNet params:", model_for_params.num_params())
 
-        # loss, optimizer, scheduler
-        loss_cfg = cfg.get('loss', None)
-        loss_fn = get_loss(loss_cfg)
-        optimizer = torch.optim.Adam(model.parameters(), lr=lr)
+        sup_loss_cfg = methods_cfg.get('cps', {}).get('loss', {}).get('supervised', {})
+        loss_fn = get_loss(sup_loss_cfg)
+        opt_cfg = cfg.get('optimizer', {}) or {}
+        wd = float(opt_cfg.get('weight_decay', 0.0))
+        momentum = float(opt_cfg.get('momentum', 0.0))
+        param_groups = [{'params': [p for p in model.parameters() if p.requires_grad], 'weight_decay': wd}]
+        optimizer = torch.optim.SGD(param_groups, lr=lr, momentum=momentum)
         scheduler = None
-        if train_cfg.get('scheduler', None):
-            sch = train_cfg['scheduler']
-            scheduler = torch.optim.lr_scheduler.StepLR(optimizer, step_size=sch.get('step_size',10), gamma=sch.get('gamma',0.1))
 
         # AMP scaler
         scaler = torch.amp.GradScaler('cuda') if train_cfg.get('use_amp', False) else None
@@ -277,75 +316,155 @@ def main():
         if is_main_process:
             cleanup_old_checkpoints(ds_out)
         
-        for epoch in range(start_epoch, epochs+1):
-            # 设置sampler的epoch (用于随机性)
-            if is_distributed and hasattr(train_loader.sampler, 'set_epoch'):
-                train_loader.sampler.set_epoch(epoch)
-            
-            if is_main_process:
-                print(f"\n[{ds_name}] CPS Epoch {epoch}/{epochs}")
-            
-            # CPS训练
-            train_res = train_one_epoch_cps_binary(
-                model, device, train_loader, optimizer, loss_fn, 
-                cps_lambda=cps_cfg.get('lambda', 1.0),
-                labeled_frac=train_cfg.get('labeled_frac', 0.1),
-                pseudo_logit_threshold=cps_cfg.get('pseudo_logit_threshold', 0.0),
-                scaler=scaler, 
-                log_every=train_cfg.get('log_every', 50)
-            )
-            
-            if is_main_process:
-                print(f"[{ds_name}] CPS Train: loss={train_res['total_loss']:.4f} dice={train_res['dice']:.4f} "
-                      f"sup_loss={train_res.get('sup_loss', 0):.4f} cps_loss={train_res.get('cps_loss', 0):.4f} "
-                      f"time={train_res['time']:.1f}s")
-
-            # 验证只在主进程执行，使用branch1
-            if is_main_process:
-                # 创建验证用的模型包装器，只返回branch1的输出
-                class ValidationWrapper(torch.nn.Module):
-                    def __init__(self, dual_model):
-                        super().__init__()
-                        self.dual_model = dual_model
-                    
-                    def forward(self, x):
-                        return self.dual_model(x, branch='branch1')
-                
-                val_model = ValidationWrapper(model.module if hasattr(model, 'module') else model)
-                val_res = validate_one_epoch(val_model, device, val_loader, loss_fn, n_save=0,
-                                           out_dir=os.path.join(ds_out, 'val'), compute_slow_metrics=False, max_visualize=16)
-                print(f"[{ds_name}] Val  : loss={val_res['loss']:.4f} dice={val_res['dice']:.4f} time={val_res['time']:.1f}s")
-                with open(global_log_path, 'a', newline='', encoding='utf-8') as f:
-                    writer = csv.writer(f)
-                    writer.writerow([ds_name, epoch, train_res['dice'], val_res.get('dice', -1.0), args.seed])
+        iters_per_epoch = len(unlabeled_loader)
+        max_iters = int(train_cfg.get('max_iters', 0))
+        validate_cfg = train_cfg.get('validate', {}) or {}
+        val_every = int(validate_cfg.get('every', 0))
+        log_every = int(train_cfg.get('log_every', 50))
+        cur_epoch = 1
+        # set epoch for both loaders at start
+        if set_epoch_each_epoch and is_distributed:
+            if hasattr(labeled_loader.sampler, 'set_epoch'):
+                labeled_loader.sampler.set_epoch(cur_epoch)
+            if hasattr(unlabeled_loader.sampler, 'set_epoch'):
+                unlabeled_loader.sampler.set_epoch(cur_epoch)
+        l_iter = iter(labeled_loader)
+        u_iter = iter(unlabeled_loader)
+        scheduler_cfg = train_cfg.get('scheduler', {}) or {}
+        use_warmup_poly = (scheduler_cfg.get('type', '') == 'warmup_poly')
+        warmup_iters = int(scheduler_cfg.get('warmup_iters', 0))
+        lr_power = float(scheduler_cfg.get('lr_power', 0.9))
+        base_lr = lr
+        loss_cps = (cps_cfg.get('loss', {}) or {}).get('cps', {}) or {}
+        cps_lambda = loss_cps.get('weight', 1.0)
+        pseudo_th = loss_cps.get('pseudo_label', {}).get('threshold', 0.0)
+        cps_loss_fn = torch.nn.BCEWithLogitsLoss()
+        running_loss = 0.0
+        running_dice = 0.0
+        n_since_log = 0
+        train_dice_since_val_sum = 0.0
+        train_dice_since_val_count = 0
+        for it in range(1, max_iters + 1):
+            # unlabeled drives iteration; on exhaustion restart both with new epoch
+            try:
+                u_batch = next(u_iter)
+            except StopIteration:
+                cur_epoch += 1
+                if set_epoch_each_epoch and is_distributed:
+                    if hasattr(labeled_loader.sampler, 'set_epoch'):
+                        labeled_loader.sampler.set_epoch(cur_epoch)
+                    if hasattr(unlabeled_loader.sampler, 'set_epoch'):
+                        unlabeled_loader.sampler.set_epoch(cur_epoch)
+                l_iter = iter(labeled_loader)
+                u_iter = iter(unlabeled_loader)
+                u_batch = next(u_iter)
+            # labeled cycles independently
+            try:
+                l_batch = next(l_iter)
+            except StopIteration:
+                l_iter = iter(labeled_loader)
+                l_batch = next(l_iter)
+            imgs_l, masks_l, _ = l_batch
+            imgs_u, _, _ = u_batch
+            imgs_l = imgs_l.to(device, non_blocking=True)
+            masks_l = masks_l.to(device, non_blocking=True)
+            imgs_u = imgs_u.to(device, non_blocking=True)
+            labeled_size = imgs_l.shape[0]
+            imgs = torch.cat([imgs_l, imgs_u], dim=0)
+            target_lab = masks_l.unsqueeze(1).float()
+            if use_warmup_poly:
+                if warmup_iters > 0 and it <= warmup_iters:
+                    cur_lr = base_lr * (it / warmup_iters)
+                else:
+                    T = max(1, max_iters - max(0, warmup_iters))
+                    t = it - max(0, warmup_iters)
+                    if t < 0: t = 0
+                    if t > T: t = T
+                    cur_lr = base_lr * pow(1.0 - (t / T), lr_power)
+                for g in optimizer.param_groups:
+                    g['lr'] = cur_lr
+            optimizer.zero_grad()
+            if scaler is not None:
+                with torch.amp.autocast('cuda'):
+                    logits1_all, logits2_all = model(imgs, branch='both')
+                    if labeled_size > 0:
+                        sup_loss1 = loss_fn(logits1_all[:labeled_size], target_lab)
+                        sup_loss2 = loss_fn(logits2_all[:labeled_size], target_lab)
+                        sup_loss = sup_loss1 + sup_loss2
+                    else:
+                        sup_loss = torch.tensor(0.0, device=device)
+                    with torch.no_grad():
+                        pseudo1 = (logits1_all.detach() >= pseudo_th).float()
+                        pseudo2 = (logits2_all.detach() >= pseudo_th).float()
+                    cps_loss1 = cps_loss_fn(logits1_all, pseudo2)
+                    cps_loss2 = cps_loss_fn(logits2_all, pseudo1)
+                    cps_loss = cps_loss1 + cps_loss2
+                    total_loss = sup_loss + cps_lambda * cps_loss
+                scaler.scale(total_loss).backward()
+                scaler.step(optimizer)
+                scaler.update()
             else:
-                val_res = {'dice': -1.0}  # 非主进程的占位值
-
-            if scheduler is not None:
-                scheduler.step()
-
-            # 保存模型 (只在主进程)
-            if is_main_process:
-                model_state = model.module.state_dict() if is_distributed else model.state_dict()
-                state = {'epoch': epoch, 'model_state': model_state, 'optim_state': optimizer.state_dict()}
-                
-                # 保存最佳模型
-                if val_res.get('dice', -1.0) > best_metric:
-                    best_metric = val_res['dice']
-                    best_epoch = epoch
-                    best_train_dice = train_res['dice']
-                    best_path = os.path.join(ds_out, 'best_cps.pth')
-                    torch.save(state, best_path)
-                    print(f"[{ds_name}] New best CPS dice={best_metric:.4f}. Saved {best_path}")
-                
-                # 保存最新模型
-                last_path = os.path.join(ds_out, 'last_cps.pth')
-                torch.save(state, last_path)
-                print(f"[{ds_name}] Saved latest CPS model to {last_path}")
-            
-            # 同步所有进程
-            if is_distributed:
-                dist.barrier()
+                logits1_all, logits2_all = model(imgs, branch='both')
+                if labeled_size > 0:
+                    sup_loss1 = loss_fn(logits1_all[:labeled_size], target_lab)
+                    sup_loss2 = loss_fn(logits2_all[:labeled_size], target_lab)
+                    sup_loss = sup_loss1 + sup_loss2
+                else:
+                    sup_loss = torch.tensor(0.0, device=device)
+                with torch.no_grad():
+                    pseudo1 = (logits1_all.detach() >= pseudo_th).float()
+                    pseudo2 = (logits2_all.detach() >= pseudo_th).float()
+                cps_loss1 = cps_loss_fn(logits1_all, pseudo2)
+                cps_loss2 = cps_loss_fn(logits2_all, pseudo1)
+                cps_loss = cps_loss1 + cps_loss2
+                total_loss = sup_loss + cps_lambda * cps_loss
+                total_loss.backward()
+                optimizer.step()
+            with torch.no_grad():
+                if labeled_size > 0:
+                    probs = torch.sigmoid(logits1_all[:labeled_size])
+                    preds = (probs > 0.5).long()
+                    batch_dice = dice_score(preds, masks_l)
+                else:
+                    batch_dice = 0.0
+            running_loss += total_loss.item()
+            running_dice += batch_dice
+            n_since_log += 1
+            train_dice_since_val_sum += batch_dice
+            train_dice_since_val_count += 1
+            if is_main_process and (log_every > 0) and (it % log_every == 0 or it == max_iters):
+                avg_loss = running_loss / max(1, n_since_log)
+                avg_dice = running_dice / max(1, n_since_log)
+                print(f"[{ds_name}] iter {it}/{max_iters} lr={optimizer.param_groups[0]['lr']:.6f} loss={avg_loss:.4f} dice={avg_dice:.4f}")
+                running_loss = 0.0
+                running_dice = 0.0
+                n_since_log = 0
+            if (val_every > 0) and (it % val_every == 0 or it == max_iters):
+                if is_main_process:
+                    class ValidationWrapper(torch.nn.Module):
+                        def __init__(self, dual_model):
+                            super().__init__()
+                            self.dual_model = dual_model
+                        def forward(self, x):
+                            return self.dual_model(x, branch='branch1')
+                    val_model = ValidationWrapper(model.module if hasattr(model, 'module') else model)
+                    val_res = validate_one_epoch(val_model, device, val_loader, loss_fn, n_save=0, out_dir=os.path.join(ds_out, 'val'), compute_slow_metrics=False, max_visualize=16)
+                    train_dice_200 = train_dice_since_val_sum / max(1, train_dice_since_val_count)
+                    with open(global_log_path, 'a', newline='', encoding='utf-8') as f:
+                        w = csv.writer(f)
+                        w.writerow([ds_name, args.seed, it, train_dice_200, val_res.get('dice', -1.0)])
+                    train_dice_since_val_sum = 0.0
+                    train_dice_since_val_count = 0
+                    model_state = model.module.state_dict() if is_distributed else model.state_dict()
+                    state = {'iter': it, 'epoch': cur_epoch, 'model_state': model_state, 'optim_state': optimizer.state_dict()}
+                    if val_res.get('dice', -1.0) > best_metric:
+                        best_metric = val_res['dice']
+                        best_train_dice = train_dice_200
+                        torch.save(state, os.path.join(ds_out, 'best_cps.pth'))
+                        print(f"[{ds_name}] New best CPS dice={best_metric:.4f} at iter={it}")
+                    torch.save(state, os.path.join(ds_out, 'last_cps.pth'))
+                if is_distributed:
+                    dist.barrier()
 
         # end dataset training
         if is_main_process:
@@ -353,7 +472,35 @@ def main():
             # 追加每个数据集的最佳验证记录到CSV（最后一行摘要）
             with open(global_log_path, 'a', newline='', encoding='utf-8') as f:
                 writer = csv.writer(f)
-                writer.writerow([ds_name, 'best', best_train_dice if best_train_dice is not None else '', best_metric, args.seed])
+                writer.writerow([ds_name, args.seed, 'best', best_train_dice if best_train_dice is not None else '', best_metric])
+
+            best_path = os.path.join(ds_out, 'best_cps.pth')
+            if os.path.isfile(best_path):
+                ckpt = torch.load(best_path, map_location=device)
+                st = None
+                for k in ('model_state','state_dict','model_state_dict','model','state'):
+                    if k in ckpt:
+                        st = ckpt[k]
+                        break
+                if st is None and isinstance(ckpt, dict):
+                    st = ckpt
+                newst = {}
+                for k,v in st.items():
+                    newst[k[len('module.'):]] = v if isinstance(k, str) and k.startswith('module.') else v
+                tgt = model.module if is_distributed else model
+                tgt.load_state_dict(newst, strict=False)
+                class ValidationWrapper(torch.nn.Module):
+                    def __init__(self, dual_model):
+                        super().__init__()
+                        self.dual_model = dual_model
+                    def forward(self, x):
+                        return self.dual_model(x, branch='branch1')
+                test_model = ValidationWrapper(tgt)
+                tres = validate_one_epoch(test_model, device, test_loader, loss_fn, n_save=0, out_dir=os.path.join(ds_out, 'test'), compute_slow_metrics=False, max_visualize=16)
+                print(f"[{ds_name}] Test: loss={tres['loss']:.4f} dice={tres['dice']:.4f}")
+                with open(global_log_path, 'a', newline='', encoding='utf-8') as f:
+                    w = csv.writer(f)
+                    w.writerow([ds_name, args.seed, 'test', '', tres.get('dice', -1.0)])
 
     # 清理DDP
     cleanup_ddp()

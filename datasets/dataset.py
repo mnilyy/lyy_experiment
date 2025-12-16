@@ -100,7 +100,7 @@ class BasenameSegDataset(Dataset):
       - 如果你构造该类时不传 pipeline，则会使用默认的 train/val pipeline（default_*_pipeline）。
       - 本类不再对 pipeline 的返回值做任何转换或缩放，直接返回 apply_pipeline 的输出。
     """
-    def __init__(self, dataset_dir, split='train', img_size=None, max_samples=None, pipeline=None):
+    def __init__(self, dataset_dir, split='train', img_size=None, max_samples=None, pipeline=None, mean=None, std=None):
         self.dataset_dir = dataset_dir
         self.images_dir = os.path.join(dataset_dir, 'images')
         self.masks_dir = os.path.join(dataset_dir, 'masks')
@@ -113,15 +113,17 @@ class BasenameSegDataset(Dataset):
             basenames = basenames[:max_samples]
         self.basenames = basenames
         self.img_size = tuple(img_size) if img_size is not None else None
+        self.mean = mean
+        self.std = std
 
         # pipeline selection: 如果没有显式传入 pipeline，使用 transforms 中的默认 pipeline（train / val）
         if pipeline is not None:
             self.pipeline = pipeline
         else:
             if split == 'train':
-                self.pipeline = default_train_pipeline(self.img_size) if self.img_size is not None else default_train_pipeline()
+                self.pipeline = default_train_pipeline(self.img_size, mean=self.mean, std=self.std) if self.img_size is not None else default_train_pipeline(mean=self.mean, std=self.std)
             else:
-                self.pipeline = default_val_pipeline(self.img_size) if self.img_size is not None else default_val_pipeline()
+                self.pipeline = default_val_pipeline(self.img_size, mean=self.mean, std=self.std) if self.img_size is not None else default_val_pipeline(mean=self.mean, std=self.std)
 
         # 明确指出：本类假定 pipeline 会返回已经张量化的结果
         if self.pipeline is None:

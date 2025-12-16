@@ -118,7 +118,16 @@ def validate_one_epoch(model, device, loader, loss_fn, n_save=0, out_dir=None,
 
     # prepare CSV writer if out_dir specified
     os.makedirs(out_dir, exist_ok=True) if out_dir else None
-    csv_path = os.path.join(out_dir, f'val_metrics_epoch.csv') if out_dir else None
+    if out_dir:
+        base = os.path.basename(out_dir)
+        if 'test' in base:
+            csv_path = os.path.join(out_dir, 'test_metrics_epoch.csv')
+        elif 'val' in base:
+            csv_path = os.path.join(out_dir, 'val_metrics_epoch.csv')
+        else:
+            csv_path = os.path.join(out_dir, 'metrics_epoch.csv')
+    else:
+        csv_path = None
     csv_file = open(csv_path, 'w', newline='', encoding='utf-8') if csv_path else None
     csv_writer = csv.writer(csv_file) if csv_file else None
     if csv_writer:
@@ -265,12 +274,21 @@ def validate_one_epoch(model, device, loader, loss_fn, n_save=0, out_dir=None,
 
     # save overlay grid if requested
     if out_dir and len(vis_imgs) > 0:
-        overlay_path = os.path.join(out_dir, f'val_overlays.png')
+        base = os.path.basename(out_dir)
+        if 'test' in base:
+            overlay_name = 'test_overlays.png'
+            masks_name = 'test_masks.png'
+        elif 'val' in base:
+            overlay_name = 'val_overlays.png'
+            masks_name = 'val_masks.png'
+        else:
+            overlay_name = 'eval_overlays.png'
+            masks_name = 'eval_masks.png'
+        overlay_path = os.path.join(out_dir, overlay_name)
         save_overlay_grid(vis_imgs, vis_gts, vis_preds, overlay_path, n_cols=4)
         print("Saved overlays to:", overlay_path)
 
-        # also save binary masks grid (original | GT-mask | Pred-mask) with a different filename
-        masks_path = os.path.join(out_dir, f'val_masks.png')
+        masks_path = os.path.join(out_dir, masks_name)
         try:
             save_masks_grid(vis_imgs, vis_gts, vis_preds, masks_path, n_cols=4)
             print("Saved masks grid to:", masks_path)

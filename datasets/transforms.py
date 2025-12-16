@@ -143,53 +143,46 @@ def apply_pipeline(pipeline, pil_img, pil_mask):
     return img_o, mask_o
 
 # ---------- 默认训练/验证流水线（为你的 albumentations 2.0.8 量身定制） ----------
-def default_train_pipeline(img_size=None):
+def default_train_pipeline(img_size=None, mean=None, std=None):
     """
-    默认训练流水线（适用于 albumentations==2.0.8）
-    步骤（按顺序）：
-      1) RandomResizedCrop(size=(h,w), ...) ：对大图先随机裁剪并缩放到目标尺度（保留更多原图信息）
-      2) Horizontal flip / rotate90 / noise / photometric jitter 等随机增强（只作用于 image）
-      3) Resize 确保输出精确为目标 (h,w)（兜底）
-      4) Normalize（ImageNet mean/std）
-      5) ToTensorV2 -> 返回 torch.Tensor
-    说明：
-      - 我们在 RandomResizedCrop 中使用 size=(h,w)（这是 albumentations 2.0.8 推荐的签名）
-      - 使用 ToTensorV2 使得输出直接适配训练网络（C,H,W float），mask 为 (H,W) long
+    默认训练流水线（轻量、无裁剪）：HFlip/VFlip -> Resize -> Normalize -> ToTensorV2
     """
     hw = _to_hw(img_size) or (512, 512)
     h, w = hw
-    seq = [
-        A_RandomResizedCrop(h, w, scale=(0.8, 1.0), ratio=(0.75, 1.33), p=0.7),
-        A_HFlip(p=0.5),
-        A_RandomRotate90(p=0.3),
-        A_GaussNoise(p=0.2),
-        A_OneOf := A.OneOf([A.ColorJitter(), A_RandomGamma()]) if False else None  # placeholder (不会被执行)
-        # 上面只为代码风格演示；下面用实际组合
-    ]
-    # 为了清晰不使用占位符，直接写实际 seq：
+    mn = tuple(mean) if mean is not None else (0.0, 0.0, 0.0)
+    st = tuple(std) if std is not None else (1.0, 1.0, 1.0)
+    # 旧默认训练增强（包含 RandomResizedCrop 等）
     seq = [
         A_RandomResizedCrop(h, w, scale=(0.8, 1.0), ratio=(0.75, 1.33), p=0.7),
         A_HFlip(p=0.5),
         A_RandomRotate90(p=0.3),
         A_GaussNoise(p=0.2),
         A.OneOf([A_ColorJitter(p=0.3), A_RandomGamma(p=0.2)], p=0.3),
-        # 兜底 resize 确保输出尺寸
         A_Resize(h, w),
-        A_Normalize(mean=(0.0,0.0,0.0),std=(1.0,1.0,1.0)),   # ImageNet mean/std
+        A_Normalize(mean=mn, std=st),
         A_ToTensorV2()
     ]
+    # seq = [
+    #     A_HFlip(p=0.5),
+    #     A_VFlip(p=0.5),
+    #     A_Resize(h, w),
+    #     A_Normalize(mean=mn, std=st),
+    #     A_ToTensorV2()
+    # ]
     return build_pipeline_from_list(seq)
 
-def default_val_pipeline(img_size=(512,512)):
+def default_val_pipeline(img_size=(512,512), mean=None, std=None):
     """
     验证/测试流水线（确定性）： Resize -> Normalize -> ToTensorV2
     注意：输出尺寸为 img_size 指定值
     """
     hw = _to_hw(img_size) or (512,512)
     h, w = hw
+    mn = tuple(mean) if mean is not None else (0.0, 0.0, 0.0)
+    st = tuple(std) if std is not None else (1.0, 1.0, 1.0)
     seq = [
         A_Resize(h, w),
-        A_Normalize(mean=(0.0,0.0,0.0),std=(1.0,1.0,1.0)),
+        A_Normalize(mean=mn, std=st),
         A_ToTensorV2()
     ]
     return build_pipeline_from_list(seq)

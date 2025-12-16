@@ -21,6 +21,7 @@ from torch.cuda.amp import GradScaler
 from torch.utils.data import DataLoader
 from torch.utils.data.distributed import DistributedSampler
 from torch.nn.parallel import DistributedDataParallel as DDP
+from utils.seed import set_seed, seed_worker, create_generator
 
 from datasets.dataset import BasenameSegDataset
 from models.unet import UNet
@@ -57,6 +58,8 @@ def parse_args():
     p.add_argument('--resume', default=None, help='optional checkpoint path to resume (applied per-dataset if provided path contains {dataset})')
     p.add_argument('--max_samples', type=int, default=None, help='limit number of samples in dataset (for fast debugging)')
     p.add_argument('--num_workers', type=int, default=None, help='override num_workers from config')
+    p.add_argument('--device', type=int, default=0, help='CUDA device index to use when not using DDP')
+    p.add_argument('--seed', type=int, default=42, help='random seed for reproducible runs')
     return p.parse_args()
 
 def load_config(path):
@@ -64,19 +67,18 @@ def load_config(path):
         return yaml.safe_load(f)
 
 def build_dataloader_for_dataset(ds_dir, split, img_size, batch_size, num_workers, max_samples=None, 
-                                shuffle=False, pipeline=None, is_distributed=False, world_size=1):
+                                shuffle=False, pipeline=None, is_distributed=False, world_size=1, seed=42):
     """构建数据加载器，支持DDP"""
     ds = BasenameSegDataset(ds_dir, split=split, img_size=tuple(img_size), max_samples=max_samples, pipeline=pipeline)
     
-    # DDP模式下使用DistributedSampler
     sampler = None
     if is_distributed and split == 'train':
         sampler = DistributedSampler(ds, num_replicas=world_size, shuffle=shuffle)
-        shuffle = False  # 使用sampler时不能同时设置shuffle
+        shuffle = False
     
     loader = DataLoader(ds, batch_size=batch_size, shuffle=shuffle, sampler=sampler,
-                        num_workers=num_workers, pin_memory=True,
-                        drop_last=(split=='train'))
+                        num_workers=num_workers, pin_memory=True, drop_last=(split=='train'),
+                        worker_init_fn=seed_worker, generator=create_generator(seed))
     return ds, loader
 
 my_custom_train_transforms = [
@@ -93,7 +95,10 @@ def main():
     
     # 设置DDP
     rank, world_size, local_rank, is_distributed = setup_ddp()
-    device = torch.device(f'cuda:{local_rank}')
+    if is_distributed:
+        device = torch.device(f'cuda:{local_rank}')
+    else:
+        device = torch.device(f'cuda:{args.device}') if torch.cuda.is_available() else torch.device('cpu')
     
     # 只在主进程打印信息
     is_main_process = rank == 0
@@ -104,8 +109,9 @@ def main():
         if is_distributed:
             print(f"Multi-GPU DDP training with {world_size} GPUs")
         else:
-            print("Single GPU training")
+            print("Single GPU training" if torch.cuda.is_available() else "Single CPU training")
     
+    set_seed(args.seed, deterministic=False)
     cfg = load_config(args.config)
 
     data_root = cfg['data']['root']
@@ -121,6 +127,8 @@ def main():
     num_workers = args.num_workers if args.num_workers is not None else num_workers_cfg
     epochs = train_cfg.get('epochs', 10)
     lr = train_cfg.get('lr', 1e-4)
+    if is_distributed:
+        lr = lr * world_size
     out_root = args.out_root if args.out_root is not None else cfg.get('out_dir', 'checkpoints')
 
     for ds_name in datasets_to_run:
@@ -138,12 +146,17 @@ def main():
             train_ds, train_loader = build_dataloader_for_dataset(
                 ds_dir, 'train', img_size, batch_size, num_workers, 
                 max_samples=args.max_samples, shuffle=True, pipeline=my_custom_pipeline,
-                is_distributed=is_distributed, world_size=world_size
+                is_distributed=is_distributed, world_size=world_size, seed=args.seed
             )
             val_ds, val_loader = build_dataloader_for_dataset(
-                ds_dir, 'test', img_size, batch_size, num_workers, 
+                ds_dir, 'val', img_size, batch_size, num_workers,
                 max_samples=None, shuffle=False,
-                is_distributed=False, world_size=world_size  # 验证不使用分布式
+                is_distributed=False, world_size=world_size, seed=args.seed
+            )
+            test_ds, test_loader = build_dataloader_for_dataset(
+                ds_dir, 'test', img_size, batch_size, num_workers,
+                max_samples=None, shuffle=False,
+                is_distributed=False, world_size=world_size, seed=args.seed
             )
         except FileNotFoundError as e:
             if is_main_process:
@@ -151,7 +164,7 @@ def main():
             continue
 
         if is_main_process:
-            print(f"Loaded {ds_name}: train={len(train_ds)}  val={len(val_ds)}")
+            print(f"Loaded {ds_name}: train={len(train_ds)}  val={len(val_ds)}  test={len(test_ds)}")
 
         # model (fresh)
         model_cfg = cfg.get('model', {})
@@ -161,6 +174,9 @@ def main():
                      bilinear=model_cfg.get('bilinear', True),
                      norm=model_cfg.get('norm', 'in'))
         model = model.to(device)
+        
+        if is_distributed and model_cfg.get('norm', 'in') == 'bn':
+            model = torch.nn.SyncBatchNorm.convert_sync_batchnorm(model)
         
         # DDP包装模型
         if is_distributed:
@@ -173,13 +189,13 @@ def main():
             print("Model params:", model_for_params.num_params())
 
         # loss, optimizer, scheduler
-    loss_cfg = cfg.get('loss', None)
-    loss_fn = get_loss(loss_cfg)
-    optimizer = torch.optim.Adam(model.parameters(), lr=lr)
-    scheduler = None
-    if train_cfg.get('scheduler', None):
-        sch = train_cfg['scheduler']
-        scheduler = torch.optim.lr_scheduler.StepLR(optimizer, step_size=sch.get('step_size',10), gamma=sch.get('gamma',0.1))
+        loss_cfg = cfg.get('loss', None)
+        loss_fn = get_loss(loss_cfg)
+        optimizer = torch.optim.Adam(model.parameters(), lr=lr)
+        scheduler = None
+        if train_cfg.get('scheduler', None):
+            sch = train_cfg['scheduler']
+            scheduler = torch.optim.lr_scheduler.StepLR(optimizer, step_size=sch.get('step_size',10), gamma=sch.get('gamma',0.1))
 
         # AMP scaler
         scaler = torch.amp.GradScaler('cuda') if train_cfg.get('use_amp', False) else None
@@ -197,7 +213,7 @@ def main():
 
         # optionally resume (只在主进程处理)
         if args.resume and is_main_process:
-            resume_path = args.resume.format(dataset=ds_name) if '{dataset' in args.resume else args.resume
+            resume_path = args.resume.format(dataset=ds_name) if '{dataset}' in args.resume else args.resume
             if os.path.isfile(resume_path):
                 print("Resuming from:", resume_path)
                 ckpt = torch.load(resume_path, map_location=device)
@@ -293,6 +309,25 @@ def main():
 
         # end dataset training
         if is_main_process:
+            # strictly use best checkpoint for test evaluation
+            best_path = os.path.join(ds_out, 'best.pth')
+            ckpt = torch.load(best_path, map_location=device)
+            st = None
+            for cand in ('model_state','state_dict','model_state_dict','model','state'):
+                if cand in ckpt:
+                    st = ckpt[cand]; break
+            if st is None and isinstance(ckpt, dict):
+                st = ckpt
+            newst = {}
+            for k, v in st.items():
+                newst[k[len('module.'):]] = v if isinstance(k, str) and k.startswith('module.') else v
+            target_model = model.module if is_distributed else model
+            target_model.load_state_dict(newst, strict=False)
+            print(f"[{ds_name}] Using best checkpoint for test: {best_path}")
+
+            test_res = validate_one_epoch(target_model, device, test_loader, loss_fn, n_save=0,
+                                          out_dir=os.path.join(ds_out, 'test'), compute_slow_metrics=False, max_visualize=16)
+            print(f"[{ds_name}] Test : loss={test_res['loss']:.4f} dice={test_res['dice']:.4f} time={test_res['time']:.1f}s")
             print(f"\nFinished training dataset: {ds_name}. Best dice = {best_metric:.4f}")
 
     # 清理DDP
